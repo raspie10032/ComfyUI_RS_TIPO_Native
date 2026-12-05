@@ -21,7 +21,12 @@ These are alternative backends selected by `model_family`, never a two-model
 translation chain. Korean input requires Gemma TIPO; TIPO 2.1 accepts English.
 [한국어 사용법](docs/usage.ko.md) · [Model sources and download behavior](docs/native-models.md)
 
-**Version 0.2.15** fixes a Gemma TIPO VRAM allocation failure seen on ComfyUI
+**Version 0.2.16** fixes false exclusion matches in TIPO 2.1. Tag output
+checks whole tags, and natural-language output checks word boundaries.
+Phrases supplied in active source prompts take priority over matching
+exclusions. Other exclusions still apply.
+
+Version 0.2.15 fixes a Gemma TIPO VRAM allocation failure seen on ComfyUI
 0.46.0. When the per-layer embedding is backed by CPU memory and supports
 row lookup, Gemma TIPO can transfer only the rows needed by the input tokens.
 
@@ -194,8 +199,9 @@ the pinned assets.
   affected fields revert to their own source. Ambiguous documents revert the
   entire scene to its sources. Failed tag conversion retains its own caption.
   Duplicate JSON keys, arrays of participants and unknown slot keys are never
-  guessed into slots. Explicit exclusion conflicts in the source fail before
-  loading the model. No fallback switches to another model.
+  guessed into slots. Phrases explicitly supplied in an active source take
+  priority over matching exclusions; other exclusions remain active. No fallback
+  switches to another model.
 - The adapters are experimental. They can omit details, add unwanted tags, or
   misunderstand an interaction. The result panel exposes source, final output,
   raw model calls, active base/adapter and applied LoRA target count.

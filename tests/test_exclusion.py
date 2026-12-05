@@ -1,12 +1,15 @@
+import sys
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, decoders
 
 import test_native
-from rs_tipo_native.exclusion import TagExclusion, normalize, parse_excluded, validate_sources
-from rs_tipo_native.generation import choose_token, complete
+from rs_tipo_native.exclusion import TagExclusion, normalize, parse_excluded, effective_exclusions
+from rs_tipo_native.generation import Completion, choose_token, complete
+from rs_tipo_native.expansion import expand_owned
 from rs_tipo_native.nodes import RSTIPOPrompt
 
 
@@ -39,12 +42,91 @@ class ExclusionTests(unittest.TestCase):
         self.assertTrue(c.allows([], 6))  # hairs is not hair
         self.assertFalse(c.allows([], 2))
 
-    def test_original_conflict_before_model_load_and_inactive_ignored(self):
-        with patch('rs_tipo_native.nodes.acquire_model') as load:
-            with self.assertRaisesRegex(ValueError, 'conflicts with character 1'):
-                RSTIPOPrompt().expand(character_count=1, character1='(RED_HAIR:1.2)', excluded_tags='red hair')
-            load.assert_not_called()
-        validate_sources(('red hair',), [('character', 'blue hair')])
+    def test_source_phrases_override_only_matching_exclusions(self):
+        tags = parse_excluded('heart-shaped pupils, red hair, blue eyes, watermark')
+        for source in ('(RED_HAIR:1.2), heart-shaped pupils',
+                       '1.3::red_hair, heart-shaped pupils ::',
+                       'Adult with red hair and heart-shaped pupils.'):
+            with self.subTest(source=source):
+                self.assertEqual(effective_exclusions(tags, (source,)), ('blue eyes', 'watermark'))
+        self.assertEqual(effective_exclusions(('hair', 'red hair'), ('chair, red hairs',)),
+                         ('hair', 'red hair'))
+        self.assertEqual(effective_exclusions(('red hair',), ('red', 'hair')), ('red hair',))
+        self.assertEqual(effective_exclusions(tags, ('garden',)), tags)
+
+    def test_both_backends_ignore_source_conflicts_and_leave_inactive_exclusions(self):
+        for family, runtime in (('gemma_tipo', 'gemma_runtime'), ('tipo_2_1', 'tipo_runtime')):
+            with self.subTest(family=family), \
+                 patch('rs_tipo_native.interface.pipe_adapter', return_value=None), \
+                 patch(f'rs_tipo_native.{runtime}.run_scene', return_value=(
+                     '(heart-shaped pupils:1.3)', ('(RED_HAIR:1.2), smiling',), {})) as run:
+                result = RSTIPOPrompt().expand(model_family=family, character_count=1,
+                    common_prompt='(heart-shaped pupils:1.3)', character1='(RED_HAIR:1.2)',
+                    character2='blue eyes', excluded_tags='heart-shaped pupils, red hair, blue eyes, watermark')
+                self.assertEqual(run.call_args.kwargs['excluded'], ('blue eyes', 'watermark'))
+                self.assertEqual(result['result'][1:3],
+                    ('(heart-shaped pupils:1.3)', '(RED_HAIR:1.2), smiling'))
+
+    def test_owned_expansion_filters_conflicts_before_sampling_and_keeps_weights(self):
+        raw = Completion('smiling<|eos|>', [], 1, 'eos', .01)
+        with patch('rs_tipo_native.expansion.complete', return_value=raw) as run:
+            output, _ = expand_owned(None, test_native.make_tokenizer(), 'garden',
+                '(RED_HAIR:1.2)', excluded_tags='red hair, watermark', protect_source=False)
+        self.assertEqual(run.call_args.kwargs['excluded_tags'], 'watermark')
+        self.assertEqual(output, '(RED_HAIR:1.2), smiling')
+
+    def test_owned_expansion_drops_excluded_tag_groups_before_budgeting(self):
+        raw = Completion('(blue eyes, WATER_MARK:1.2), skirt, short skirt<|eos|>', [], 1, 'eos', .01)
+        with patch('rs_tipo_native.expansion.complete', return_value=raw):
+            output, report = expand_owned(None, test_native.make_tokenizer(), 'garden',
+                '(RED_HAIR:1.2)', excluded_tags='water mark, skirt', protect_source=False,
+                max_added_tags=1)
+        self.assertEqual(output, '(RED_HAIR:1.2), short skirt')
+        self.assertEqual(report['rejected_tags'], [
+            {'tag': '(blue eyes, WATER_MARK:1.2)', 'reason': 'excluded tag'},
+            {'tag': 'skirt', 'reason': 'excluded tag'},
+        ])
+
+    def test_native_scene_allows_substring_inside_other_word_in_both_formats(self):
+        from rs_tipo_native.tipo_runtime import run_scene
+        comfy = ModuleType('comfy'); comfy.__path__ = []
+        mm = ModuleType('comfy.model_management')
+        mm.throw_exception_if_processing_interrupted = Mock()
+        utils = ModuleType('comfy.utils'); utils.ProgressBar = Mock()
+        text = 'An adult stands inside the cathedral.'
+        with patch.dict(sys.modules, {'comfy': comfy, 'comfy.model_management': mm, 'comfy.utils': utils}), \
+             patch('rs_tipo_native.runtime.acquire_model', return_value=(object(), object())), \
+             patch('rs_tipo_native.tipo_runtime.expand_owned', return_value=('adult, cathedral',
+                 {'text': 'cathedral', 'seconds': .01})), \
+             patch('rs_tipo_native.tipo_runtime.complete', return_value=Completion(text, [], 1, 'eos', .01)):
+            for format_name, expected in (('tags', 'adult, cathedral'), ('natural_language', text)):
+                with self.subTest(output_format=format_name):
+                    _, slots, _ = run_scene('', ('adult',), excluded=('cat',), output_format=format_name)
+                    self.assertEqual(slots, (expected,))
+
+    def test_native_scene_filters_conflicts_through_output_validation(self):
+        from rs_tipo_native.tipo_runtime import run_scene
+        comfy = ModuleType('comfy'); comfy.__path__ = []
+        mm = ModuleType('comfy.model_management')
+        mm.throw_exception_if_processing_interrupted = Mock()
+        utils = ModuleType('comfy.utils'); utils.ProgressBar = Mock()
+        text = 'adult with heart-shaped pupils, smiling'
+        raw = Completion(text, [], 1, 'eos', .01)
+        for output_format in ('tags', 'natural_language'):
+            with self.subTest(output_format=output_format), \
+                 patch.dict(sys.modules, {'comfy': comfy, 'comfy.model_management': mm,
+                    'comfy.utils': utils}), \
+                 patch('rs_tipo_native.runtime.acquire_model', return_value=(object(), object())), \
+                 patch('rs_tipo_native.tipo_runtime.expand_owned', return_value=(text,
+                    {'text': text, 'seconds': .01})) as expand, \
+                 patch('rs_tipo_native.tipo_runtime.complete', return_value=raw) as complete_call:
+                scene, slots, _ = run_scene('heart-shaped pupils', ('heart-shaped pupils',),
+                    excluded=('heart-shaped pupils', 'watermark'), expand_common=True,
+                    output_format=output_format)
+                self.assertEqual((scene, slots), (text, (text,)))
+                call = expand if output_format == 'tags' else complete_call
+                self.assertEqual(call.call_count, 2)
+                self.assertTrue(all(c.kwargs['excluded_tags'] == 'watermark' for c in call.call_args_list))
 
     def test_sampling_rechecks_topk_and_greedy_after_block(self):
         for temp in (0., .5):

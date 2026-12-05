@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.16 — 2026-12-06
+
+- Check whole tags in TIPO 2.1 tag output and word boundaries in natural-language
+  output so a short exclusion no longer rejects an unrelated longer word.
+- Keep phrases explicitly supplied in active source prompts when they overlap
+  with exclusions. Continue applying the other exclusions.
+
 ## 0.2.15 — 2026-11-19
 
 - Fix a Gemma TIPO out-of-memory error observed on ComfyUI 0.46.0.

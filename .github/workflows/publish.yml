@@ -65,10 +65,9 @@ jobs:
         env:
           REGISTRY_ACCESS_TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
           COMFY_NODE_CHANGELOG: >-
-            Fix a Gemma TIPO VRAM allocation failure on ComfyUI 0.46.0.
-            For supported CPU-backed per-layer embeddings, transfer the rows
-            needed by the input tokens to CUDA. This avoids allocating the
-            whole 4.375 GiB table on the affected model.
+            Fix false TIPO 2.1 exclusion matches using whole tags or word
+            boundaries. Keep active source phrases when they overlap with
+            exclusions and continue applying the other exclusions.
         run: |
           test -n "$REGISTRY_ACCESS_TOKEN"
           comfy --skip-prompt --no-enable-telemetry node publish --token "$REGISTRY_ACCESS_TOKEN"

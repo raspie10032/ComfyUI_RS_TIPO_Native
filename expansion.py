@@ -4,7 +4,7 @@ from dataclasses import asdict, is_dataclass, replace
 from .control import controlled_prompt
 from .generation import complete
 from .grounding import guard_additions, model_text
-from .exclusion import parse_excluded, validate_sources
+from .exclusion import normalize, parse_excluded, effective_exclusions
 from .additions import select_additions
 from .metadata import metadata_fields, UNSPECIFIED
 
@@ -59,8 +59,9 @@ def expand_owned(model, tokenizer, common, character=None, *, common_weight=0.5,
                  quality_era=UNSPECIFIED, **sampling):
     if max_added_tags is not None and (type(max_added_tags) is not int or not 1 <= max_added_tags <= 32):
         raise ValueError('TIPO max_added_tags must be between 1 and 32.')
-    validate_sources(parse_excluded(sampling.get('excluded_tags', '')),
-                     [('common_prompt', common), ('character', character or '')])
+    excluded = effective_exclusions(parse_excluded(sampling.get('excluded_tags', '')),
+                                    (common, character or ''))
+    sampling['excluded_tags'] = ', '.join(excluded)
     prompt, attention = controlled_prompt(tokenizer, common, character, length=length,
         common_weight=common_weight, character_weight=character_weight,
         interaction=interaction, interaction_weight=interaction_weight,
@@ -75,9 +76,18 @@ def expand_owned(model, tokenizer, common, character=None, *, common_weight=0.5,
     # Budget only genuinely new candidates, even with protection disabled.
     completion = proposed
     rejected = []
+    if excluded:
+        kept = []
+        for tag in split_tags(proposed):
+            if any(normalize(part) in excluded for part in split_tags(model_text(tag))):
+                rejected.append({'tag': tag, 'reason': 'excluded tag'})
+            else:
+                kept.append(tag)
+        completion = ', '.join(kept)
     if protect_source:
-        kept, rejected = guard_additions(original, proposed.split(","), common=common,
+        kept, incompatible = guard_additions(original, completion.split(","), common=common,
             interaction=interaction, character=character is not None, peer_actions=peer_actions)
+        rejected.extend(incompatible)
         completion = ", ".join(kept)
     if max_added_tags is not None:
         candidates = [t.strip() for t in completion.split(',') if t.strip()]

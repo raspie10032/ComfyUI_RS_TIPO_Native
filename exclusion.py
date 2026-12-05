@@ -25,16 +25,20 @@ def parse_excluded(text):
     return tags
 
 
-def validate_sources(tags, sources):
-    """Source text remains authoritative; resolve contradictions before loading."""
-    wanted = set(tags)
-    for label, text in sources:
-        for part in re.split(r'[,\n\r]+', model_text(text)):
-            tag = normalize(part)
-            if tag in wanted:
-                raise ValueError(f'TIPO excluded_tags conflicts with {label}: {tag}. '
-                                 'Remove it from the source or exclusion list. / '
-                                 '원문과 제외 목록이 충돌합니다. 한쪽을 수정해 주세요.')
+def effective_exclusions(tags, sources):
+    """Explicit source phrases take priority over the request's exclusions."""
+    sources = tuple(normalize(text) for text in sources)
+    return tuple(tag for tag in tags if not any(
+        _contains_phrase(source, tag) for source in sources))
+
+
+def _contains_phrase(normalized, tag):
+    return re.search(r'(?<!\w)' + re.escape(tag) + r'(?!\w)', normalized) is not None
+
+
+def contains_excluded(text, tags):
+    normalized = normalize(text)
+    return any(_contains_phrase(normalized, tag) for tag in tags)
 
 
 class TagExclusion:

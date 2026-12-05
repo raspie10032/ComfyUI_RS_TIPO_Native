@@ -12,7 +12,7 @@ import re
 import sys
 import time
 
-from .exclusion import normalize
+from .exclusion import normalize, effective_exclusions
 from .tipo_native_lora import (apply_tipo_lora, _file_stat, adapter_choices, ensure_adapter,
     adapter_details, checked_strength, PRESAMPLING_ADAPTER, LOCAL_PRESAMPLING_ADAPTER)
 
@@ -121,8 +121,7 @@ def run_scene(common, characters, *, model='auto', adapter='pilot-002', output_f
         tag_response, contains_excluded)
     if output_format not in ('tags', 'natural_language'):
         raise ValueError('Unknown Gemma TIPO output_format.')
-    if any(contains_excluded(source, excluded) for source in (common, *characters)):
-        raise ValueError('Gemma TIPO source conflicts with excluded_tags. Resolve the source/exclusion conflict before generation.')
+    excluded = effective_exclusions(excluded, (common, *characters))
     # The node owns image weights. The model only expands their unweighted
     # meaning, so punctuation changes cannot discard an otherwise valid field.
     from .prompt_weights import detach_weights

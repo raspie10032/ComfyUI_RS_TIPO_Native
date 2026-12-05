@@ -4,7 +4,7 @@ import re
 
 from .generation import complete
 from .expansion import expand_owned
-from .exclusion import normalize, validate_sources
+from .exclusion import contains_excluded, effective_exclusions
 from .grounding import model_text
 from .scene_context import scene_context
 from .download import MODEL_NAME, MODEL_REVISION
@@ -18,14 +18,13 @@ def validate_request(common, characters, excluded, output_format, max_tokens):
     if any(re.search(r'[\u1100-\u11ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]', s)
            for s in (common, *characters, *excluded)):
         raise ValueError('TIPO 2.1 needs English prompts and exclusions. Select Gemma TIPO for Korean input. No translation model is loaded. / 한국어는 Gemma TIPO를 선택해 주세요.')
-    validate_sources(excluded, [('common_prompt', common),
-        *((f'character {i}', s) for i, s in enumerate(characters, 1))])
 
 
 def run_scene(common, characters, *, output_format='tags', length='long',
               max_added_tags=6, expand_common=False, excluded=(), metadata=None,
               max_tokens=2048, temperature=.3, seed=0, protect_source=True,
               common_weight=.5, character_weight=1.5):
+    excluded = effective_exclusions(excluded, (common, *characters))
     validate_request(common, characters, excluded, output_format, max_tokens)
     from .runtime import acquire_model
     from .gemma_runtime import status
@@ -78,9 +77,9 @@ def run_scene(common, characters, *, output_format='tags', length='long',
             for phrase in re.findall(r'\([^()]+:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)', source):
                 if phrase not in output:
                     raise ValueError('TIPO 2.1 caption lost a weighted phrase; use tags or Gemma TIPO. / 가중치 구절이 누락됐습니다. 태그 또는 Gemma TIPO를 사용해 주세요.')
+            if contains_excluded(output, excluded):
+                raise ValueError('TIPO 2.1 output contains an excluded phrase. / 제외 구절이 출력에 포함됐습니다.')
             report = {**asdict(result), 'input': prompt}
-        if any(phrase in normalize(output) for phrase in excluded):
-            raise ValueError('TIPO 2.1 output contains an excluded phrase. / 제외 구절이 출력에 포함됐습니다.')
         calls.append({'slot': 'common' if index is None else index + 1, **report})
         return output
 

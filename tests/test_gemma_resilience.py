@@ -162,11 +162,15 @@ class ResilienceTests(unittest.TestCase):
                 run_scene('cafe '*5000, ())
         load.assert_not_called()
 
-    def test_source_exclusion_conflict_fails_before_loading_weights(self):
-        with patch('rs_tipo_native.gemma_runtime.load_gemma') as load:
-            with self.assertRaisesRegex(ValueError, 'source conflicts'):
-                run_scene('cafe', ('Adult with blue eyes.',), excluded=('blue eyes',))
-        load.assert_not_called()
+    def test_source_exclusion_conflict_keeps_source_and_other_exclusions(self):
+        raw = '{"common":"cafe","characters":{"1":"Adult with blue eyes, waving."}}'
+        with patch('rs_tipo_native.gemma_runtime.load_gemma', return_value=(object(), {})), \
+             patch('rs_tipo_native.gemma_runtime.generate', return_value=(raw, INFO)) as call:
+            scene, slots, _ = run_scene('cafe', ('Adult with blue eyes.',),
+                excluded=('blue eyes', 'watermark'), output_format='natural_language')
+        self.assertEqual((scene, slots), ('cafe', ('Adult with blue eyes, waving.',)))
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.kwargs['excluded'], ('watermark',))
 
     def test_invalid_tag_json_retries_once_and_recovers_own_caption(self):
         raw = '{"common":"","characters":{"1":"Adult wearing a blue coat."}}'

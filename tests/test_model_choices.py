@@ -30,8 +30,7 @@ class ModelChoices(unittest.TestCase):
         with patch('rs_tipo_native.runtime.acquire_model', side_effect=AssertionError('loaded')):
             for settings, message in [({'common_prompt': '카페'}, 'English'),
                 ({'excluded_tags': '파란_눈'}, 'English'),
-                ({'generation_max_tokens': 8192}, '4096'),
-                ({'common_prompt': 'blue eyes', 'excluded_tags': 'blue_eyes'}, 'excluded')]:
+                ({'generation_max_tokens': 8192}, '4096')]:
                 with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, message):
                     RSTIPOPrompt().expand(**{'character_count': 0, 'common_prompt': 'cafe',
                         'model_family': 'tipo_2_1', **settings})

@@ -3,21 +3,22 @@ import json
 from .generation import complete
 from .expansion import expand_owned, expand_pipe, append_completion, finished_completion
 from .runtime import LOCK, MODEL_NAME, MODEL_REVISION, acquire_model
-from .exclusion import parse_excluded, validate_sources
+from .exclusion import parse_excluded, effective_exclusions
 from .metadata import metadata_inputs, metadata_fields, UNSPECIFIED
 from .tipo_native_lora import adapter_choices, default_adapter
 
 
 def exclusion_input():
     return {"excluded_tags": ("STRING", {"multiline": True, "default": "",
-        "tooltip": "Comma/newline-separated tags to block during token selection, for all active outputs. Not post-removal. Exact normalized tags; no synonym inference. Source conflicts are errors. / 생성 단계 제외 태그: 쉼표·줄바꿈으로 구분. 원문과 충돌하면 오류."})}
+        "tooltip": "Comma/newline-separated tags to block during token selection, for all active outputs. Not post-removal. Normalized phrases; no synonym inference. Tags explicitly supplied in the source take priority. / 생성 단계 제외 태그: 쉼표·줄바꿈으로 구분. 원문에 직접 쓴 태그는 제외하지 않고 유지."})}
 
 
 def run_completion(prompt, max_new_tokens, seed, temperature, excluded_tags=""):
     import comfy.model_management as mm
     from comfy.utils import ProgressBar
     bar = ProgressBar(max_new_tokens)
-    validate_sources(parse_excluded(excluded_tags), [('source tag field', prompt.rsplit('tag:', 1)[-1])])
+    excluded_tags = ', '.join(effective_exclusions(parse_excluded(excluded_tags),
+        (prompt.rsplit('tag:', 1)[-1],)))
     with LOCK:
         model, tokenizer = acquire_model()
         result = complete(model, tokenizer, prompt, max_new_tokens=max_new_tokens,
@@ -108,16 +109,16 @@ def run_owned(common, character, length, max_new_tokens, seed, temperature,
               common_weight, character_weight, pipe=None, expand_common=False, excluded_tags=""):
     import comfy.model_management as mm
     from comfy.utils import ProgressBar
-    sources = [('common_prompt', common), ('character', character)]
+    sources = [common, character]
     if pipe is not None:
         source = getattr(pipe, 'source_pipe', None) if hasattr(pipe, 'slots') else pipe
         if not common.strip():
-            sources.append(('pipe common', getattr(source, 'prompt', '') or ''))
+            sources.append(getattr(source, 'prompt', '') or '')
         for i, row in enumerate(getattr(pipe, 'slots', getattr(pipe, 'characters', ())), 1):
             if hasattr(pipe, 'slots') and (pipe.prompt_count is None or row.number > pipe.prompt_count or not row.enabled or row.kind != 'character'):
                 continue
-            sources.append((f'character {i}', row.prompt))
-    validate_sources(parse_excluded(excluded_tags), sources)
+            sources.append(row.prompt)
+    excluded_tags = ', '.join(effective_exclusions(parse_excluded(excluded_tags), sources))
     with LOCK:
         model, tokenizer = acquire_model()
         def run(scene, person):
@@ -255,14 +256,12 @@ class RSTIPOPrompt:
         from .interface import validate_inputs, pipe_adapter, make_building_pipe, pipe_is_requested
         from .gemma_runtime import run_scene, status_context
         characters = validate_inputs(common_prompt, character_count, values)
-        excluded = parse_excluded(excluded_tags)
+        excluded = effective_exclusions(parse_excluded(excluded_tags), (common_prompt, *characters))
         if model_family not in ('gemma_tipo', 'tipo_2_1'):
             raise ValueError('Select Gemma TIPO or TIPO 2.1. / 모델 계열을 선택해 주세요.')
         if model_family == 'tipo_2_1':
             from .tipo_runtime import validate_request
             validate_request(common_prompt, characters, excluded, output_format, generation_max_tokens)
-        validate_sources(excluded, [('common_prompt', common_prompt),
-            *((f'character {i}', text) for i, text in enumerate(characters, 1))])
         if type(max_added_tags) is not int or not 1 <= max_added_tags <= 32:
             raise ValueError('TIPO max_added_tags must be between 1 and 32.')
         if type(generation_max_tokens) is not int or not 256 <= generation_max_tokens <= 8192:
