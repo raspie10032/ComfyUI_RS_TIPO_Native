@@ -2,7 +2,7 @@
 
 No Kohaku model, translation model, or Seasonal installation is used here.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
@@ -443,22 +443,58 @@ def generate(clip, instruction, *, max_tokens=2048, temperature=.3, seed=0, excl
     if not isinstance(tokens, dict) or set(tokens) != {'gemma4'}:
         raise ValueError('Gemma TIPO requires the matching Gemma 4 E2B base/tokenizer.')
     transformer = clip.cond_stage_model.gemma4.transformer
-    bar = ProgressBar(max_tokens)
+    from .gemma_q4_boost import BoostFailure, create_boost, failure_reason
+
+    def run(boost=None):
+        bar = ProgressBar(max_tokens)
+        failed = False
+        try:
+            with token_constraints(transformer, clip.decode, excluded,
+                    mm.throw_exception_if_processing_interrupted,
+                    lambda n: bar.update_absolute(n, max_tokens)) as exclusion:
+                with torch.inference_mode(), _per_layer_embedding_rows(transformer) as embedding_rows, (
+                        boost.activate() if boost is not None else nullcontext()):
+                    ids = clip.generate(tokens, do_sample=temperature > 0, max_length=max_tokens,
+                        temperature=max(.01, temperature), top_k=64, top_p=.95, min_p=.05,
+                        repetition_penalty=1.05, seed=seed)
+            return ids, exclusion, embedding_rows
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            cleanup = getattr(sys.modules.get('comfy.model_prefetch'), 'cleanup_prefetch_queues', None)
+            if callable(cleanup):
+                try:
+                    cleanup()
+                except Exception:
+                    if not failed:
+                        raise
+                    logging.debug('RS TIPO cleanup after generation failure', exc_info=True)
+
     started = time.monotonic()
+    fallback = None
+    boost = None
     try:
-        with token_constraints(transformer, clip.decode, excluded,
-                mm.throw_exception_if_processing_interrupted,
-                lambda n: bar.update_absolute(n, max_tokens)) as exclusion:
-            with torch.inference_mode(), _per_layer_embedding_rows(transformer) as embedding_rows:
-                ids = clip.generate(tokens, do_sample=temperature > 0, max_length=max_tokens,
-                    temperature=max(.01, temperature), top_k=64, top_p=.95, min_p=.05,
-                    repetition_penalty=1.05, seed=seed)
-        raw = clip.decode(ids)
-    finally:
-        cleanup = getattr(sys.modules.get('comfy.model_prefetch'), 'cleanup_prefetch_queues', None)
-        if callable(cleanup):
-            cleanup()
+        boost = create_boost(clip)
+        ids, exclusion, embedding_rows = run(boost)
+    except Exception as exc:
+        device = getattr(boost, 'device', None)
+        if device is None and isinstance(exc, BoostFailure):
+            device = getattr(getattr(clip, 'patcher', None), 'load_device', None)
+        fallback = failure_reason(exc, device)
+        if fallback is None:
+            raise
+        logging.debug('RS TIPO Q4 boost failed', exc_info=True)
+
+    if fallback is not None:
+        logging.warning('RS TIPO Q4 boost: %s failed, retrying native generation.', fallback)
+        mm.throw_exception_if_processing_interrupted()
+        boost = None
+        ids, exclusion, embedding_rows = run()
+    raw = clip.decode(ids)
     mm.throw_exception_if_processing_interrupted()
     return raw, {'seconds': round(time.monotonic()-started, 4), 'output_tokens': len(ids),
                  'finish_reason': 'empty' if not raw.strip() else ('length' if len(ids) >= max_tokens else 'stop'),
-                 'exclusion': exclusion, 'per_layer_embedding': embedding_rows}
+                 'exclusion': exclusion, 'per_layer_embedding': embedding_rows,
+                 'boost': {'triton': bool(boost and boost.dequantized),
+                           'graph_tokens': boost.graph_tokens if boost else 0, 'fallback': fallback}}

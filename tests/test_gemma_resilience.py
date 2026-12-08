@@ -1,4 +1,5 @@
 """Failures at the actual generation/parser boundary, not just fluent prose."""
+from contextlib import nullcontext
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -205,6 +206,80 @@ class ResilienceTests(unittest.TestCase):
                 self.assertEqual(report['finish_reason'], expected)
                 self.assertIs(transformer.sample_token, original)
         self.assertEqual(cleanup.call_count, 3)
+
+    def test_optional_boost_retry_resets_native_sampling_and_progress(self):
+        from rs_tipo_native.gemma_q4_boost import BoostFailure
+        import torch
+
+        comfy = ModuleType('comfy'); comfy.__path__ = []
+        mm = ModuleType('comfy.model_management')
+        mm.throw_exception_if_processing_interrupted = Mock()
+        utils = ModuleType('comfy.utils'); utils.ProgressBar = Mock()
+        cleanup = Mock()
+        prefetch = SimpleNamespace(cleanup_prefetch_queues=cleanup)
+        original_sampler = Mock(side_effect=lambda scores: scores.argmax(dim=-1))
+        transformer = SimpleNamespace(sample_token=original_sampler)
+        boost = SimpleNamespace(activate=nullcontext)
+        seeds = []
+
+        def native_generate(tokens, **kwargs):
+            seeds.append(kwargs['seed'])
+            logits = torch.tensor([[0., 1.]]) if len(seeds) == 1 else torch.tensor([[1., 0.]])
+            token = transformer.sample_token(logits)
+            if len(seeds) == 1:
+                try:
+                    raise BoostFailure('CUDA Graph decode')
+                finally:
+                    raise RuntimeError('ComfyUI cleanup failed during graph failure')
+            return [int(token.item())]
+
+        def decode(ids):
+            return {0: 'clean', 1: 'blocked'}[ids[-1]]
+
+        clip = SimpleNamespace(tokenize=lambda *a, **kw: {'gemma4': []}, decode=decode,
+            cond_stage_model=SimpleNamespace(gemma4=SimpleNamespace(transformer=transformer)),
+            generate=native_generate)
+        with patch.dict(sys.modules, {'comfy': comfy, 'comfy.model_management': mm,
+                'comfy.utils': utils, 'comfy.model_prefetch': prefetch}), patch(
+                'rs_tipo_native.gemma_q4_boost.create_boost', return_value=boost):
+            raw, report = generate(clip, 'cafe', seed=91, excluded=('blocked',))
+        self.assertEqual(raw, 'clean')
+        self.assertEqual(seeds, [91, 91])
+        self.assertEqual(report['boost'], {'triton': False, 'graph_tokens': 0,
+                                          'fallback': 'CUDA Graph decode'})
+        self.assertEqual(report['exclusion']['blocked_candidates'], 0)
+        self.assertEqual(original_sampler.call_count, 3)
+        self.assertEqual(cleanup.call_count, 2)
+        self.assertIs(transformer.sample_token, original_sampler)
+
+    def test_optional_boost_does_not_retry_cancellation(self):
+        class Cancelled(BaseException):
+            pass
+
+        comfy = ModuleType('comfy'); comfy.__path__ = []
+        mm = ModuleType('comfy.model_management')
+        utils = ModuleType('comfy.utils'); utils.ProgressBar = Mock()
+        mm.throw_exception_if_processing_interrupted = Mock(side_effect=Cancelled)
+        cleanup = Mock()
+        transformer = SimpleNamespace(sample_token=Mock())
+        def fail_after_interrupt(*args, **kwargs):
+            try:
+                transformer.sample_token(None)
+            finally:
+                raise RuntimeError('ComfyUI cleanup failed during cancellation')
+
+        native_generate = Mock(side_effect=fail_after_interrupt)
+        clip = SimpleNamespace(tokenize=lambda *a, **kw: {'gemma4': []}, decode=Mock(),
+            cond_stage_model=SimpleNamespace(gemma4=SimpleNamespace(transformer=transformer)),
+            generate=native_generate)
+        boost = SimpleNamespace(activate=nullcontext, device='cuda')
+        with patch.dict(sys.modules, {'comfy': comfy, 'comfy.model_management': mm,
+                'comfy.utils': utils, 'comfy.model_prefetch': SimpleNamespace(cleanup_prefetch_queues=cleanup)}), patch(
+                'rs_tipo_native.gemma_q4_boost.create_boost', return_value=boost):
+            with self.assertRaises(Cancelled):
+                generate(clip, 'cafe')
+        native_generate.assert_called_once()
+        cleanup.assert_called_once()
 
     def test_public_node_restored_korean_is_not_reported_as_translated(self):
         from rs_tipo_native.nodes import RSTIPOPrompt

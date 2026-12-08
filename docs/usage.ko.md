@@ -98,6 +98,15 @@ Gemma 경로에는 Gemma 4 네이티브 텍스트 생성 API가 있는 ComfyUI�
 해당 API가 없다는 오류가 나오면 ComfyUI를 업데이트해 주세요.
 추론은 ComfyUI 모델 관리와 PyTorch로 수행하며, 별도 추론 서버 설치는 필요 없습니다.
 
+Gemma TIPO에서 `heretic_ara_q4`를 고르면, 지원되는 NVIDIA GPU와 Triton에서
+저VRAM 부스트를 자동으로 사용합니다. Q4 상태로 가중치를 두고 필요한 때에만
+Triton 커널로 풉니다. PyTorch 기본 할당기(`native`)에서 조건을 충족하면
+CUDA Graph도 적용합니다. `cudaMallocAsync` 환경에서는 Triton 커널만 사용합니다.
+기본 실행 환경에서 ComfyUI에 `--disable-cuda-malloc` 옵션을 주면 서버 전체에
+`native` 할당기를 사용합니다.
+부스트를 초기화하거나 실행하는 중 오류가 나면 같은 요청과 시드로 기존 PyTorch
+추론을 다시 실행합니다. 모델 세부 정보의 `calls[].boost`에서 적용 결과를 확인할 수 있습니다.
+
 **선택한 모델에 필요한 누락 파일은 첫 실행 때 자동 다운로드합니다.**
 노드에 파일명·진행률·용량과 로딩 상태가 표시됩니다.
 

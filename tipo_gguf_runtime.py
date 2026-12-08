@@ -25,14 +25,23 @@ def load_clip(text_path, tokenizer_path, vision_path=None):
     import comfy.ops
     from comfy.text_encoders import gemma4
     try:
+        from .gemma_q4_boost import ACTIVE_BOOST
         from .tipo_gguf_ops import GGUFOps, PackedWeight, GGUFModelPatcher, set_ple_offload
     except ImportError:
+        from gemma_q4_boost import ACTIVE_BOOST
         from tipo_gguf_ops import GGUFOps, PackedWeight, GGUFModelPatcher, set_ple_offload
 
     class SchemaOps(comfy.ops.manual_cast):
         # Recent ComfyUI lazily constructs Linear weights as None under aimdo,
         # even on meta. Use PyTorch's meta-only shapes for the complete schema.
         Linear = torch.nn.Linear
+
+    class GemmaQ4Transformer(gemma4.Gemma4Transformer):
+        def forward(self, x, *args, **kwargs):
+            boost = ACTIVE_BOOST.get()
+            if boost is not None and boost.decode is not None and boost.transformer.model is self:
+                return boost.decode.forward(super().forward, x, *args, **kwargs)
+            return super().forward(x, *args, **kwargs)
 
     class GemmaQ4(gemma4.Gemma4Base):
         tokenizer = gemma4.Gemma4_E2B.tokenizer
@@ -41,13 +50,20 @@ def load_clip(text_path, tokenizer_path, vision_path=None):
             super().__init__()
             config = gemma4.Gemma4_E2B_Config(**config_dict)
             self.num_layers, self.dtype = config.num_hidden_layers, dtype
-            self.model = gemma4.Gemma4Transformer(config, device=device, dtype=dtype, ops=operations)
+            self.model = GemmaQ4Transformer(config, device=device, dtype=dtype, ops=operations)
             if vision_path:
                 vision_ops = SchemaOps if device == "meta" else comfy.ops.manual_cast
                 self.multi_modal_projector = gemma4.Gemma4MultiModalProjector(config, dtype=torch.float16, device=device, ops=vision_ops)
                 self.vision_model = gemma4.Gemma4VisionEncoder(config.vision_config, dtype=torch.float16, device=device, ops=vision_ops)
 
         def logits(self, x):
+            boost = ACTIVE_BOOST.get()
+            if (boost is not None and boost.transformer is self and boost.decode is not None
+                    and x is boost.decode.output):
+                return boost.decode.output_logits
+            return self.native_logits(x)
+
+        def native_logits(self, x):
             logits = self.model.embed_tokens.project(x[:, -1:])
             cap = self.model.config.final_logit_softcapping
             if cap:

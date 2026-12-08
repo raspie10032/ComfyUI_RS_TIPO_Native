@@ -19,8 +19,10 @@ except ImportError:
     LoRAAdapter = None
 
 try:
+    from .gemma_q4_boost import ACTIVE_BOOST
     from .vendor.gguf_torch.dequant import dequantize, dequantize_functions
 except ImportError:
+    from gemma_q4_boost import ACTIVE_BOOST
     from vendor.gguf_torch.dequant import dequantize, dequantize_functions
 
 
@@ -67,6 +69,11 @@ def unpack(weight, device, dtype, rows=None, *, apply_patches=True):
             index = rows if isinstance(rows, slice) else rows.to(weight.device)
             return weight[index].to(device=device, dtype=dtype)
         return weight.to(device=device, dtype=dtype)
+    boost = ACTIVE_BOOST.get()
+    if boost is not None:
+        result = boost.unpack(weight, device, dtype, rows, apply_patches)
+        if result is not None:
+            return result
     if weight.qtype not in dequantize_functions:
         raise ValueError(f"No PyTorch GGUF decoder for {weight.qtype}; CPU fallback is disabled")
     data = weight.as_subclass(torch.Tensor)
@@ -132,10 +139,14 @@ def add_lora_output(x, output, patches):
         if strength == 0:
             continue
         up, down, alpha, *_ = adapter.weights
-        local = LoRAAdapter(adapter.loaded_keys, (
-            comfy.model_management.cast_to_device(up, x.device, x.dtype),
-            comfy.model_management.cast_to_device(down, x.device, x.dtype),
-            alpha, None, None, None))
+        cast = comfy.model_management.cast_to_device
+        boost = ACTIVE_BOOST.get()
+        if (boost is not None and boost.decode is not None and not boost.decode.unavailable
+                and x.device == boost.device):
+            up, down = boost.lora_factors(adapter, x, cast)
+        else:
+            up, down = cast(up, x.device, x.dtype), cast(down, x.device, x.dtype)
+        local = LoRAAdapter(adapter.loaded_keys, (up, down, alpha, None, None, None))
         # Native h() includes alpha/rank and multiplier. Never mutate adapters
         # shared between patcher clones, or allocate another scaled delta.
         local.multiplier = strength
