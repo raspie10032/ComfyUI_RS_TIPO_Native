@@ -6,6 +6,8 @@ ambiguous for character ownership and must go through the caller's retry path.
 import json
 import re
 
+from .prompt_weights import _escaped
+
 
 class DuplicateKeyError(json.JSONDecodeError):
     pass
@@ -94,18 +96,24 @@ def scene_json(text, repairs=None):
             characters = decode_document(match['characters'], changes)
         except (json.JSONDecodeError, ValueError):
             raise original from None
-        if (not isinstance(characters, dict) or re.search(r'(?<!\\)"[^"\r\n]*"\s*:', match['body'])):
+        if not isinstance(characters, dict) or _escaped(clean, match.end('body')):
             raise original
         body = match['body'].rstrip()
         if body.endswith(','):
             body = body[:-1].rstrip()
-        if body.endswith('"'):
-            body = body[:-1]
-        elif not re.search(r'(?<!\\)"', body):
+        # A pair of backslashes represents one literal backslash, leaving
+        # the following quote unescaped. Do not swallow extra object keys.
+        quotes = [i for i, char in enumerate(body) if char == '"' and not _escaped(body, i)]
+        key_suffix = re.compile(r'\s*:')
+        if not quotes or any(key_suffix.match(body, i+1) for i in quotes[1:]):
             raise original
+        if quotes[-1] == len(body) - 1:
+            quotes.pop()
+            body = body[:-1]
         # JSON's string decoder unescapes valid sequences; repair only unknown
         # escapes and literal control characters. Interior quotes remain text.
-        escaped = re.sub(r'(?<!\\)"', r'\\"', body)
+        unescaped = set(quotes)
+        escaped = ''.join(r'\"' if i in unescaped else c for i, c in enumerate(body))
         try:
             common = decode_document('"' + escaped + '"', changes)
         except (json.JSONDecodeError, ValueError):

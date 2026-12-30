@@ -8,11 +8,51 @@ import torch
 
 
 ACTIVE_BOOST = ContextVar('gemma_tipo_q4_boost', default=None)
+_LORA_CACHE = ContextVar('gemma_tipo_q4_lora', default=None)
 _CAPTURE_STREAMS = local()
 
 
 class BoostFailure(RuntimeError):
     """An optional kernel or graph failed. Retry with fresh native state."""
+
+
+@contextmanager
+def cache_lora():
+    """Keep device copies for one generation attempt, including eager decode."""
+    cache = {}
+    token = _LORA_CACHE.set(cache)
+    try:
+        yield
+    except torch.cuda.OutOfMemoryError as exc:
+        # Even if Triton/graphs were unavailable, allow a retry with the
+        # original per-layer transfers when cached copies used device memory.
+        if cache:
+            raise BoostFailure('CUDA out of memory') from exc
+        raise
+    finally:
+        _LORA_CACHE.reset(token)
+        cache.clear()
+
+
+def lora_factors(up, down, x, cast):
+    cache = _LORA_CACHE.get()
+    key = (up, down, x.device, x.dtype)
+    if cache is not None and key in cache:
+        return cache[key]
+    boost = ACTIVE_BOOST.get()
+    if boost is not None and boost.capturing:
+        raise BoostFailure('CUDA Graph LoRA placement')
+    try:
+        result = cast(up, x.device, x.dtype), cast(down, x.device, x.dtype)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        if boost is not None:
+            raise BoostFailure('CUDA LoRA staging') from exc
+        raise
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
 def failure_reason(error, device):
@@ -27,7 +67,7 @@ def failure_reason(error, device):
         if isinstance(error, BoostFailure):
             reason = str(error)
         elif device is not None and isinstance(error, torch.cuda.OutOfMemoryError):
-            reason = reason or 'CUDA out of memory'
+            reason = 'CUDA out of memory'
         elif device is not None and isinstance(error, accelerator_error):
             check_cuda = True
             reason = reason or 'CUDA execution'
@@ -91,7 +131,6 @@ class RequestBoost:
         self.fixed_kv = fixed_kv
         self.dequantized = False
         self.graph_tokens = 0
-        self.lora_cache = {}
         self.capturing = False
         self.decode = None
 
@@ -106,21 +145,6 @@ class RequestBoost:
             self.dequantized = True
         return result
 
-    def lora_factors(self, adapter, x, cast):
-        up, down = adapter.weights[:2]
-        key = (id(up), id(down), x.device, x.dtype)
-        result = self.lora_cache.get(key)
-        if result is None:
-            # Only the normal eager pass can read host-backed adapter data.
-            if self.capturing:
-                raise BoostFailure('CUDA Graph LoRA placement')
-            try:
-                result = (cast(up, x.device, x.dtype), cast(down, x.device, x.dtype))
-            except Exception as exc:
-                raise BoostFailure('CUDA LoRA staging') from exc
-            self.lora_cache[key] = result
-        return result
-
     @contextmanager
     def activate(self):
         if self.fixed_kv is not None:
@@ -131,7 +155,6 @@ class RequestBoost:
         finally:
             ACTIVE_BOOST.reset(token)
             self.decode = None
-            self.lora_cache.clear()
 
 
 class DecodeGraph:
@@ -171,8 +194,6 @@ class DecodeGraph:
                 or any(getattr(m, 'weight_function', None) or getattr(m, 'bias_function', None)
                        or getattr(m, 'weight_lowvram_function', None) is not None
                        or hasattr(m, '_v') for m in self.model.modules()))
-            if self.unavailable:
-                self.boost.lora_cache.clear()
             return native_forward(x, *args, **kwargs)
 
         pos = caches[0].index

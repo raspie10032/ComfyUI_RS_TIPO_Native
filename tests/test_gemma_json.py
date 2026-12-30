@@ -63,6 +63,20 @@ class GemmaJSONTests(unittest.TestCase):
         raw = '{"common": "'+common+'", "characters": {"1": "The adult holds a cup."}}'
         self.assertEqual(self.parse(raw), (common, ('The adult holds a cup.',)))
 
+    def test_common_repair_counts_backslashes_before_each_quote(self):
+        for count in range(6):
+            with self.subTest(count=count):
+                # Missing comma forces the common-string repair even with odd runs.
+                body = 'Path ' + '\\' * count + r'"North\" sign.'
+                raw = '{"common":"' + body + r'" "characters":{"1":"A \"blue\" cup."}}'
+                expected = 'Path ' + '\\' * (count // 2) + '"North" sign.'
+                self.assertEqual(self.parse(raw), (expected, ('A "blue" cup.',)))
+
+    def test_common_repair_does_not_consume_another_field_after_a_backslash(self):
+        raw = r'{"common":"Path \\" "extra":"value", "characters":{"1":"A cup."}}'
+        with self.assertRaisesRegex(ValueError, 'invalid/incomplete JSON'):
+            self.parse(raw)
+
     def test_common_missing_comma_does_not_trigger_generation_retry(self):
         raw = ('{"common": "The scene is a cafe. The lighting is soft." '
                '"characters": {"1": "The adult holds a cup."}}')

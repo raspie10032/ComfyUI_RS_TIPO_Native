@@ -301,11 +301,12 @@ class RSTIPOPrompt:
             def preserve(source, output):
                 if has_korean(source):
                     return output
-                combined, added = append_completion(source, output)
+                _, added = append_completion(source, output)
                 if not added:
                     return source
                 additions = split_tags(added)[:max_added_tags]
-                return source.rstrip().rstrip(',') + ', ' + ', '.join(additions)
+                head = source.rstrip().rstrip(',') if split_tags(source) else ''
+                return ', '.join([head, *additions] if head else additions)
             scene = preserve(common_prompt, scene) if expand_common else common_prompt
             expanded = tuple(preserve(source, output) for source, output in zip(characters, expanded))
         pipe = make_building_pipe(adapter, draft, scene, expanded) if adapter else None

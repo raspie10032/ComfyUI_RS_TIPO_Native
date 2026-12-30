@@ -19,10 +19,10 @@ except ImportError:
     LoRAAdapter = None
 
 try:
-    from .gemma_q4_boost import ACTIVE_BOOST
+    from .gemma_q4_boost import ACTIVE_BOOST, lora_factors
     from .vendor.gguf_torch.dequant import dequantize, dequantize_functions
 except ImportError:
-    from gemma_q4_boost import ACTIVE_BOOST
+    from gemma_q4_boost import ACTIVE_BOOST, lora_factors
     from vendor.gguf_torch.dequant import dequantize, dequantize_functions
 
 
@@ -139,13 +139,7 @@ def add_lora_output(x, output, patches):
         if strength == 0:
             continue
         up, down, alpha, *_ = adapter.weights
-        cast = comfy.model_management.cast_to_device
-        boost = ACTIVE_BOOST.get()
-        if (boost is not None and boost.decode is not None and not boost.decode.unavailable
-                and x.device == boost.device):
-            up, down = boost.lora_factors(adapter, x, cast)
-        else:
-            up, down = cast(up, x.device, x.dtype), cast(down, x.device, x.dtype)
+        up, down = lora_factors(up, down, x, comfy.model_management.cast_to_device)
         local = LoRAAdapter(adapter.loaded_keys, (up, down, alpha, None, None, None))
         # Native h() includes alpha/rank and multiplier. Never mutate adapters
         # shared between patcher clones, or allocate another scaled delta.

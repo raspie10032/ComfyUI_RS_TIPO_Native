@@ -10,6 +10,7 @@ from unittest.mock import patch
 import gguf
 import torch
 import test_native
+from rs_tipo_native import gemma_q4_boost  # Keep the same ContextVars outside the ComfyUI stubs.
 
 
 def load_ops():

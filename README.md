@@ -21,8 +21,10 @@ These are alternative backends selected by `model_family`, never a two-model
 translation chain. Korean input requires Gemma TIPO; TIPO 2.1 accepts English.
 [한국어 사용법](docs/usage.ko.md) · [Model sources and download behavior](docs/native-models.md)
 
-Gemma TIPO's `heretic_ara_q4` option automatically uses fused GGUF decoding
-with Triton on supported NVIDIA GPUs. CUDA Graph replay also requires a
+**Version 0.2.17** adds automatic acceleration for Gemma TIPO's
+`heretic_ara_q4` option. The node tries fused GGUF dequantization when Triton
+is available on NVIDIA GPUs with compute capability 8.0 or newer (Ampere
+onward). CUDA Graph replay also requires a
 compatible ComfyUI build and PyTorch's `native` allocator. With the default
 environment, starting ComfyUI with `--disable-cuda-malloc` selects that
 allocator for the server. Triton is optional. If the boost fails, the node
@@ -30,7 +32,12 @@ retries the same request and seed through ComfyUI's original PyTorch path.
 See `calls[].boost` in Model Details for the applied acceleration and fallback
 reason.
 
-**Version 0.2.16** fixes false exclusion matches in TIPO 2.1. Tag output
+The GGUF path can reuse LoRA weights on the device for one generation
+even with CUDA Graphs disabled. Switching between Q4 and a local BF16 model
+now clears the previous cached base and its LoRA clone. Exclusion retries
+check for cancellation and preserve the original scores.
+
+Version 0.2.16 fixes false exclusion matches in TIPO 2.1. Tag output
 checks whole tags, and natural-language output checks word boundaries.
 Phrases supplied in active source prompts take priority over matching
 exclusions. Other exclusions still apply.
@@ -153,7 +160,8 @@ large download; it is not claimed to support native Gemma inference.
    MultiCharacter Sampler. An incoming pipe retains positions, masks, LoRAs,
    references and other non-prompt state.
 
-Examples: [New Gemma default (automatic download)](examples/gemma-tipo-presampling.json) ·
+[Gemma Q4 Boost example](examples/gemma-tipo-q4-boost.json) ·
+[Gemma default (automatic download)](examples/gemma-tipo-presampling.json) ·
 [Gemma Korean (legacy adapter)](examples/gemma-tipo-korean.json) ·
 [TIPO 2.1 English tags](examples/tipo-2.1-english.json) ·
 [Gemma TIPO scale-20pct-001 (automatic download)](examples/gemma-tipo-scale-20pct.json) ·

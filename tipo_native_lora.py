@@ -328,7 +328,7 @@ def adapter_mapping(config, tensors, model_state):
     return mapping
 
 
-def apply_tipo_lora(clip, choice="none", strength=1.0):
+def apply_tipo_lora(clip, choice="none", strength=1.0, *, verified_directory=None):
     strength = checked_strength(strength)
     if choice == "none" or strength == 0:
         return clip
@@ -341,18 +341,20 @@ def apply_tipo_lora(clip, choice="none", strength=1.0):
     embed = state.get("gemma4.transformer.model.embed_tokens.weight")
     if embed is None or tuple(embed.shape) != (262144, 1536):
         raise ValueError("TIPO LoRA requires the native Gemma 4 E2B base. " + REQUIREMENTS)
-    import folder_paths
     import comfy.lora
     import comfy.utils
     import torch
     logging.warning("TIPO %s: %s", choice, REQUIREMENTS)
-    progress = comfy.utils.ProgressBar(1)
-    def update(current, total):
-        from comfy.model_management import throw_exception_if_processing_interrupted
-        throw_exception_if_processing_interrupted()
-        progress.update_absolute(current, total)
-    directory = ensure_adapter(choice, Path(folder_paths.models_dir) / "loras" / "rs_gemma_tipo",
-                               progress=update)
+    directory = verified_directory
+    if directory is None:
+        import folder_paths
+        progress = comfy.utils.ProgressBar(1)
+        def update(current, total):
+            from comfy.model_management import throw_exception_if_processing_interrupted
+            throw_exception_if_processing_interrupted()
+            progress.update_absolute(current, total)
+        directory = ensure_adapter(choice, Path(folder_paths.models_dir) / "loras" / "rs_gemma_tipo",
+                                   progress=update)
     config = json.loads((directory / "adapter_config.json").read_text(encoding="utf-8"))
     tensors = comfy.utils.load_torch_file(str(directory / "adapter_model.safetensors"), safe_load=True)
     mapping = adapter_mapping(config, tensors, state)

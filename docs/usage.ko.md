@@ -1,7 +1,12 @@
 # RS TIPO Native 가이드 — 원본 TIPO와 Gemma TIPO
 
 **원본 TIPO 2.1과 Gemma 기반 TIPO LoRA를 같은 ComfyUI 노드에서 선택해 사용하는 방법**입니다.
-기준일: 2026-11-06. 노드 이름은 **RS TIPO Native (Experimental)**입니다.
+2026-12-30 기준이며 노드 이름은 **RS TIPO Native (Experimental)**입니다.
+
+**0.2.17 Gemma Q4 부스트**는 조건이 맞으면 자동으로 켜집니다.
+CUDA Graph를 꺼도 생성 중에 GPU로 옮긴 LoRA 가중치를 재사용할 수 있습니다.
+Q4와 로컬 BF16 모델을 바꿀 때는 이전 베이스와 LoRA 복제본을 캐시에서 비웁니다.
+제외 태그로 후보를 다시 뽑는 중에도 취소할 수 있습니다.
 
 **0.2.14 화면 배율 대응:** 화면 배율·브라우저/캔버스 줌·노드 폭이 바뀌어도
 결과 패널이 노드 안에 들어가도록 수정했습니다. 긴 설명과 결과는 내부에서
@@ -98,14 +103,20 @@ Gemma 경로에는 Gemma 4 네이티브 텍스트 생성 API가 있는 ComfyUI�
 해당 API가 없다는 오류가 나오면 ComfyUI를 업데이트해 주세요.
 추론은 ComfyUI 모델 관리와 PyTorch로 수행하며, 별도 추론 서버 설치는 필요 없습니다.
 
-Gemma TIPO에서 `heretic_ara_q4`를 고르면, 지원되는 NVIDIA GPU와 Triton에서
-저VRAM 부스트를 자동으로 사용합니다. Q4 상태로 가중치를 두고 필요한 때에만
-Triton 커널로 풉니다. PyTorch 기본 할당기(`native`)에서 조건을 충족하면
+[Q4 부스트 예제](../examples/gemma-tipo-q4-boost.json)를 열거나 Gemma TIPO에서
+`advanced`를 켜고 `language_model`을 `heretic_ara_q4`로 고르세요.
+NVIDIA GPU의 CUDA 연산 능력이
+8.0 이상(Ampere부터)이고 Triton을 사용할 수 있을 때 부스트를 시도합니다.
+가중치를 Q4로 유지하다가 필요할 때 Triton 커널로 풉니다. Triton은 선택 사항입니다.
+PyTorch 기본 할당기(`native`)에서 ComfyUI가 필요한 기능을 지원하면
 CUDA Graph도 적용합니다. `cudaMallocAsync` 환경에서는 Triton 커널만 사용합니다.
 기본 실행 환경에서 ComfyUI에 `--disable-cuda-malloc` 옵션을 주면 서버 전체에
 `native` 할당기를 사용합니다.
 부스트를 초기화하거나 실행하는 중 오류가 나면 같은 요청과 시드로 기존 PyTorch
-추론을 다시 실행합니다. 모델 세부 정보의 `calls[].boost`에서 적용 결과를 확인할 수 있습니다.
+추론을 다시 실행합니다. 결과 패널의 **Model details / raw output**에서
+`calls[].boost`를 확인하세요. `triton`이 `true`이면 Triton 커널을 사용했고,
+`graph_tokens`는 CUDA Graph로 처리한 토큰 수입니다.
+기본 경로로 재시도했다면 `fallback`에 이유가 표시됩니다.
 
 **선택한 모델에 필요한 누락 파일은 첫 실행 때 자동 다운로드합니다.**
 노드에 파일명·진행률·용량과 로딩 상태가 표시됩니다.

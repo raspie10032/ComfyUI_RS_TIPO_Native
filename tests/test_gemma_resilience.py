@@ -252,6 +252,39 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(cleanup.call_count, 2)
         self.assertIs(transformer.sample_token, original_sampler)
 
+    def test_eager_lora_oom_retries_without_cache_and_low_vram_skips_staging(self):
+        from rs_tipo_native import gemma_q4_boost as boost
+        import torch
+
+        comfy = ModuleType('comfy')
+        mm = ModuleType('comfy.model_management')
+        mm.throw_exception_if_processing_interrupted = Mock()
+        transformer = SimpleNamespace(sample_token=Mock())
+        attempts = []
+        def native_generate(tokens, **kwargs):
+            cache = boost._LORA_CACHE.get()
+            attempts.append((kwargs['seed'], cache))
+            if cache is not None:
+                cache['first layer'] = object()
+                raise torch.cuda.OutOfMemoryError()
+            return [1]
+
+        clip = SimpleNamespace(tokenize=lambda *a, **kw: {'gemma4': []}, decode=lambda ids: 'ok',
+            cond_stage_model=SimpleNamespace(gemma4=SimpleNamespace(transformer=transformer)),
+            generate=native_generate)
+        with patch.dict(sys.modules, {'comfy': comfy, 'comfy.model_management': mm,
+                'comfy.utils': SimpleNamespace(ProgressBar=Mock())}):
+            raw, report = generate(clip, 'cafe', seed=91)
+            self.assertEqual(raw, 'ok')
+            self.assertEqual(report['boost']['fallback'], 'CUDA out of memory')
+            self.assertEqual(attempts, [(91, {}), (91, None)])
+            for mode in ('NO_VRAM', 'LOW_VRAM'):
+                attempts.clear()
+                mm.vram_state = SimpleNamespace(name=mode)
+                generate(clip, 'cafe', seed=19)
+                self.assertEqual(attempts, [(19, None)])
+        self.assertIsNone(boost._LORA_CACHE.get())
+
     def test_optional_boost_does_not_retry_cancellation(self):
         class Cancelled(BaseException):
             pass

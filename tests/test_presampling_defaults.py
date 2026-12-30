@@ -24,6 +24,17 @@ class PresamplingDefaults(unittest.TestCase):
         self.assertEqual(node['widgets_values'][22], named['tipo_lora'])
         self.assertEqual(node['widgets_values'][26], named['tipo_lora_strength'])
 
+    def test_q4_example_explicitly_selects_q4_in_each_widget_format(self):
+        path = Path(__file__).resolve().parents[1] / 'examples/gemma-tipo-q4-boost.json'
+        node = next(n for n in json.loads(path.read_text())['nodes'] if n['type'] == 'RSTIPOPrompt')
+        named = node['properties']['rs_tipo_widget_values']
+        self.assertEqual(named, node['widgets_values_named'])
+        for index, field, expected in ((12, 'advanced', True), (20, 'language_model', 'heretic_ara_q4'),
+                                       (22, 'tipo_lora', PRESAMPLING_ADAPTER), (25, 'model_family', 'gemma_tipo'),
+                                       (26, 'tipo_lora_strength', .25)):
+            self.assertEqual(named[field], expected)
+            self.assertEqual(node['widgets_values'][index], expected)
+
     def test_default_is_available_without_local_files_and_keeps_local_alias(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(default_adapter(root), PRESAMPLING_ADAPTER)

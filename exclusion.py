@@ -10,7 +10,10 @@ from .grounding import model_text
 
 
 def normalize(text):
-    return ' '.join(unicodedata.normalize('NFKC', model_text(text)).casefold()
+    # SD and NAI weight syntax require a closing parenthesis or a double colon.
+    if ':' in text and (')' in text or '::' in text):
+        text = model_text(text)
+    return ' '.join(unicodedata.normalize('NFKC', text).casefold()
                     .replace('_', ' ').split())
 
 

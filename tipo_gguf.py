@@ -2,7 +2,6 @@
 """Explicit first-use download and selection, without importing GPU packages."""
 import logging
 from pathlib import Path
-from functools import lru_cache
 import threading
 
 try:
@@ -70,7 +69,6 @@ def _signature(path):
     return str(path), signature, object() if signature[-1] is None else None
 
 
-@lru_cache(maxsize=1)
 def _load(text, tokenizer, vision):
     try:
         from .tipo_gguf_runtime import load_clip
@@ -79,7 +77,8 @@ def _load(text, tokenizer, vision):
     return load_clip(text[0], tokenizer[0], vision[0] if vision else None)
 
 
-def resolve_clip(clip, source="connected_clip", image=None, gguf_path="", mmproj_path="", tokenizer_path=""):
+def resolve_clip(clip, source="connected_clip", image=None, gguf_path="", mmproj_path="", tokenizer_path="",
+                 *, load_base=_load):
     if source not in SOURCES:
         raise ValueError("Unknown Gemma model_source")
     if source == "connected_clip":
@@ -116,4 +115,4 @@ def resolve_clip(clip, source="connected_clip", image=None, gguf_path="", mmproj
         text = asset(gguf_path, TEXT)
         tokenizer = asset(tokenizer_path, TOKENIZER)
         vision = asset(mmproj_path, VISION) if image is not None else None
-        return _load(text, tokenizer, vision)
+        return load_base(text, tokenizer, vision)

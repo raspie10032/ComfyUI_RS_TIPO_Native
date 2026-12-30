@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
-from test_gguf_projection import ops, packed_weight
+from test_gguf_projection import gemma_q4_boost as boost, ops, packed_weight
 
 
 class NativeAdapter:
@@ -69,6 +69,45 @@ class GGUFLoraBypassTests(unittest.TestCase):
         actual = self.layer(self.x)
         self.assertTrue(torch.equal(actual, expected))
         ops.comfy.model_management.cast_to_device.assert_not_called()
+
+    def test_request_scoped_casts_reuse_only_matching_weights_and_dtype(self):
+        cast = ops.comfy.model_management.cast_to_device
+        def apply(x, strength=.5, adapter=None):
+            output = x.new_zeros((*x.shape[:-1], 17))
+            return ops.add_lora_output(x, output, [(strength, adapter or self.adapter)])
+
+        expected = apply(self.x)
+        cast.reset_mock()
+        with self.assertRaises(InterruptedError), boost.cache_lora():
+            cache = boost._LORA_CACHE.get()
+            self.assertTrue(torch.equal(apply(self.x), expected))
+            self.assertTrue(torch.equal(apply(self.x, 1.), expected * 2))
+            self.assertEqual(cast.call_count, 2)
+            apply(self.x.float())
+            self.assertEqual(cast.call_count, 4)
+            other = NativeAdapter({'second'}, (-self.up, *self.adapter.weights[1:]))
+            self.assertTrue(torch.equal(apply(self.x, adapter=other), -expected))
+            self.assertEqual(cast.call_count, 6)
+            raise InterruptedError
+        self.assertFalse(cache)
+        self.assertIsNone(boost._LORA_CACHE.get())
+        with boost.cache_lora():
+            self.assertTrue(torch.equal(apply(self.x), expected))
+        self.assertEqual(cast.call_count, 8)
+        self.assertIsNone(boost._LORA_CACHE.get())
+        self.assertIs(self.adapter.weights[0], self.up)
+        self.assertEqual(self.adapter.multiplier, 1.)
+
+    def test_capture_uses_warmed_factors_and_never_loads_new_ones(self):
+        cast = ops.comfy.model_management.cast_to_device
+        request = boost.RequestBoost(None, None, self.x.device, None)
+        with boost.cache_lora(), request.activate():
+            warm = ops.lora_factors(self.up, self.down, self.x, cast)
+            request.capturing = True
+            self.assertIs(ops.lora_factors(self.up, self.down, self.x, cast), warm)
+            with self.assertRaisesRegex(boost.BoostFailure, 'placement'):
+                ops.lora_factors(self.up, self.down, self.x.float(), cast)
+            self.assertEqual(cast.call_count, 2)
 
     def test_unsupported_patch_chains_fall_back_in_full(self):
         variants = [

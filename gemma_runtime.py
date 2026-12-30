@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import sys
+from threading import Lock
 import time
 
 from .exclusion import normalize, effective_exclusions
@@ -48,18 +49,49 @@ def model_choices():
         return ['auto', 'heretic_ara_q4']
 
 
-@lru_cache(maxsize=1)
-def _load_native(path, signature):
-    import comfy.sd as sd
-    return sd.load_clip([path], clip_type=sd.CLIPType.STABLE_DIFFUSION)
+_BASE = {}
+_LOAD_LOCK = Lock()
+
+
+def _load_base(text, tokenizer=None, vision=None):
+    """Share one slot across GGUF and native files, including file revisions."""
+    key = (text, tokenizer, vision)
+    if key not in _BASE:
+        # A patched clone also owns the old weights. Release both references
+        # before allocating another base, even for an unpatched next request.
+        _adapt.cache_clear()
+        _BASE.clear()
+        if tokenizer is None:
+            import comfy.sd as sd
+            clip = sd.load_clip([text[0]], clip_type=sd.CLIPType.STABLE_DIFFUSION)
+        else:
+            from .tipo_gguf import _load
+            clip = _load(text, tokenizer, vision)
+        _BASE[key] = clip
+    return _BASE[key]
 
 
 @lru_cache(maxsize=1)
-def _adapt(clip, choice, signature, strength=1.0):
-    return apply_tipo_lora(clip, choice, strength=strength)
+def _adapt(clip, choice, signature, strength=1.0, directory=None):
+    if directory is not None and _adapter_signature(directory, choice) != signature:
+        raise ValueError('TIPO adapter changed while loading the Gemma base. Retry generation.')
+    return apply_tipo_lora(clip, choice, strength=strength, verified_directory=directory)
+
+
+def _adapter_signature(directory, choice):
+    files = ['adapter_config.json', 'adapter_model.safetensors']
+    if choice.startswith('local:'):
+        files.append('local-adapter.json')
+    return tuple(_file_stat(directory / name) for name in files)
 
 
 def load_gemma(model='auto', adapter='pilot-002', lora_strength=1.0):
+    # Keep base selection and clone insertion atomic across both backends.
+    with _LOAD_LOCK:
+        return _load_gemma(model, adapter, lora_strength)
+
+
+def _load_gemma(model, adapter, lora_strength):
     lora_strength = checked_strength(lora_strength)
     from .tipo_gguf import resolve_clip, check_native_runtime
     check_native_runtime()
@@ -76,23 +108,21 @@ def load_gemma(model='auto', adapter='pilot-002', lora_strength=1.0):
     # Validate/download the small adapter before loading a multi-GiB base.
     directory = (ensure_adapter(adapter, Path(folder_paths.models_dir) / 'loras' / 'rs_gemma_tipo', progress)
                  if lora_strength else None)
-    signature = (tuple(_file_stat(directory / name) for name in
-                      ('adapter_config.json', 'adapter_model.safetensors')) if directory else ())
+    signature = _adapter_signature(directory, adapter) if directory else ()
     choices = model_choices()
     if model == 'auto':
         preferred = 'gemma4-e2b-native-bf16.safetensors'
         model = preferred if preferred in choices else 'heretic_ara_q4'
     if model == 'heretic_ara_q4':
-        clip = resolve_clip(None, 'heretic_ara_q4')
+        clip = resolve_clip(None, 'heretic_ara_q4', load_base=_load_base)
         base = model
     else:
         if model not in choices:
             raise ValueError('Gemma TIPO base not found in text_encoders; select auto or an unmerged Gemma 4 E2B base.')
-        import folder_paths
         path = Path(folder_paths.get_full_path_or_raise('text_encoders', model)).resolve()
-        clip = _load_native(str(path), _file_stat(path))
+        clip = _load_base((str(path), _file_stat(path)))
         base = str(path)
-    result = _adapt(clip, adapter, signature, lora_strength) if lora_strength else clip
+    result = _adapt(clip, adapter, signature, lora_strength, directory) if lora_strength else clip
     patches = result.patcher.patches
     expected = 190 if lora_strength else 0
     if len(patches) != expected:
@@ -339,6 +369,39 @@ def run_scene(common, characters, *, model='auto', adapter='pilot-002', output_f
     return scene, slots, info
 
 
+def _gemma_vocab(decode):
+    """Only the standard Gemma decoder has the word boundaries used below."""
+    tokenizer = getattr(getattr(decode, '__self__', None), 'tokenizer', None)
+    gemma = getattr(tokenizer, 'gemma4', None)
+    try:
+        decoder = gemma.tokenizer.tokenizer.decoder
+        config = json.loads(decoder.__getstate__())
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if config == {'type': 'Sequence', 'decoders': [
+            {'type': 'Replace', 'pattern': {'String': '▁'}, 'content': ' '},
+            {'type': 'ByteFallback'}, {'type': 'Fuse'}]}:
+        vocab = getattr(gemma, 'inv_vocab', None)
+        if isinstance(vocab, dict):
+            return vocab
+    return None
+
+
+def _window_start(history, start, vocab, decode, longest):
+    """Trim on a word boundary only when a whole phrase fits before the last word."""
+    size = len(history) - start
+    if size < 32 or size % 16:
+        return start
+    middle = start + size // 2
+    for cut in range(middle, len(history)):
+        if vocab[history[cut]].startswith(('▁', ' ', '\n', '\t')):
+            stable, _, _ = decode(history[cut:]).rpartition(' ')
+            if len(normalize(stable)) > longest:
+                return cut
+            break
+    return start
+
+
 @contextmanager
 def token_constraints(transformer, decode, excluded, interrupt, progress):
     """Wrap only this instance for this request; restore even on cancellation.
@@ -367,21 +430,41 @@ def token_constraints(transformer, decode, excluded, interrupt, progress):
             return token
     else:
         history = []
+        vocab = _gemma_vocab(decode)
+        longest = max(map(len, excluded))
+        start = 0
+        any_tag = re.compile(r'(?<!\w)(?:' + '|'.join(map(re.escape, excluded)) + r')(?!\w)')
 
         def sample(logits, *args, **kwargs):
-            interrupt()
+            nonlocal start, vocab
             scores = logits
             for attempt in range(logits.shape[-1]):
+                interrupt()
                 if not torch.isfinite(scores).any():
                     raise RuntimeError('Gemma TIPO exclusions block all candidate tokens. Simplify excluded_tags.')
-                token = original(scores, *args, **kwargs)
+                # Samplers can apply penalties or truncate the distribution in place.
+                token = original(scores.clone(), *args, **kwargs)
                 candidate = int(token[0].item())
-                text = normalize(decode([*history, candidate]))
-                blocked = next((tag for tag, pat in patterns if pat.search(text)), None)
-                if blocked is None:
+                # Special tokens, byte fallback and weights can rewrite arbitrary
+                # earlier text. Keep all ids so we can return to full decoding.
+                piece = vocab.get(candidate) if vocab is not None else None
+                safe = bool(piece) and '<' not in piece and '(' not in piece
+                offset = start if safe else 0
+                raw = decode([*history[offset:], candidate])
+                if safe and '::' in raw:
+                    safe = False
+                    if offset:
+                        raw = decode([*history, candidate])
+                text = normalize(raw)
+                if not any_tag.search(text):
                     history.append(candidate)
+                    if safe:
+                        start = _window_start(history, start, vocab, decode, longest)
+                    else:
+                        vocab, start = None, 0
                     progress(len(history))
                     return token
+                blocked = next(tag for tag, pat in patterns if pat.search(text))
                 hits[blocked] = hits.get(blocked, 0) + 1
                 if attempt == 0:
                     scores = logits.clone()
@@ -443,16 +526,20 @@ def generate(clip, instruction, *, max_tokens=2048, temperature=.3, seed=0, excl
     if not isinstance(tokens, dict) or set(tokens) != {'gemma4'}:
         raise ValueError('Gemma TIPO requires the matching Gemma 4 E2B base/tokenizer.')
     transformer = clip.cond_stage_model.gemma4.transformer
-    from .gemma_q4_boost import BoostFailure, create_boost, failure_reason
+    from .gemma_q4_boost import BoostFailure, cache_lora, create_boost, failure_reason
 
     def run(boost=None):
         bar = ProgressBar(max_tokens)
+        low_vram = getattr(getattr(mm, 'vram_state', None), 'name', '') in ('NO_VRAM', 'LOW_VRAM')
+        use_cache = fallback != 'CUDA out of memory' and (
+            not low_vram or getattr(boost, 'fixed_kv', None) is not None)
         failed = False
         try:
             with token_constraints(transformer, clip.decode, excluded,
                     mm.throw_exception_if_processing_interrupted,
                     lambda n: bar.update_absolute(n, max_tokens)) as exclusion:
-                with torch.inference_mode(), _per_layer_embedding_rows(transformer) as embedding_rows, (
+                with (torch.inference_mode(), _per_layer_embedding_rows(transformer) as embedding_rows,
+                        cache_lora() if use_cache else nullcontext(),
                         boost.activate() if boost is not None else nullcontext()):
                     ids = clip.generate(tokens, do_sample=temperature > 0, max_length=max_tokens,
                         temperature=max(.01, temperature), top_k=64, top_p=.95, min_p=.05,

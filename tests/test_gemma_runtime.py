@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import torch
 import test_native
 from rs_tipo_native.gemma_runtime import token_constraints, run_scene
@@ -9,6 +9,120 @@ from rs_tipo_native.gemma_prompt import (caption_anchors, deduplicate_tag_render
     prose_source, labelled_character_fields)
 
 class GemmaRuntimeTests(unittest.TestCase):
+    def test_switching_base_evicts_patched_clone_and_respects_file_revisions(self):
+        import sys
+        from rs_tipo_native import gemma_runtime as runtime
+
+        runtime._adapt.cache_clear()
+        self.addCleanup(runtime._adapt.cache_clear)
+        def new_base(*args, **kwargs):
+            self.assertFalse(runtime._BASE)
+            self.assertEqual(runtime._adapt.cache_info().currsize, 0)
+            return object()
+
+        sd = SimpleNamespace(load_clip=Mock(side_effect=new_base),
+                             CLIPType=SimpleNamespace(STABLE_DIFFUSION='sd'))
+        with patch.object(runtime, '_BASE', {}), \
+             patch.dict(sys.modules, {'comfy': SimpleNamespace(sd=sd), 'comfy.sd': sd}), \
+             patch('rs_tipo_native.tipo_gguf._load', side_effect=new_base) as q4, \
+             patch.object(runtime, 'apply_tipo_lora', return_value=object()):
+            gguf = (('q4', 1), ('tokenizer', 1), None)
+            first = runtime._load_base(*gguf)
+            runtime._adapt(first, 'pilot-002', ('sig',))
+            self.assertIs(runtime._load_base(*gguf), first)
+            self.assertEqual(runtime._adapt.cache_info().currsize, 1)
+            native = runtime._load_base(('native', 1))
+            self.assertIs(runtime._load_base(('native', 1)), native)
+            self.assertIsNot(runtime._load_base(('native', 2)), native)
+            self.assertIsNot(runtime._load_base(*gguf), first)
+            self.assertEqual(len(runtime._BASE), 1)
+            self.assertEqual((q4.call_count, sd.load_clip.call_count), (2, 2))
+
+    def test_adapter_changed_during_base_load_is_not_applied(self):
+        from rs_tipo_native import gemma_runtime as runtime
+
+        with patch.object(runtime, '_adapter_signature', return_value=('changed',)), \
+             patch.object(runtime, 'apply_tipo_lora') as apply:
+            with self.assertRaisesRegex(ValueError, 'adapter changed'):
+                runtime._adapt(object(), 'pilot-002', ('original',), .25, 'verified')
+            apply.assert_not_called()
+
+    def test_empty_or_separator_only_common_gets_no_leading_comma(self):
+        from rs_tipo_native.nodes import RSTIPOPrompt
+        for common in ('', '  ', ' , ,\t, ', '\u3000, '):
+            with self.subTest(common=common), \
+                 patch('rs_tipo_native.gemma_runtime.run_scene',
+                       return_value=('cafe, sunlight', ('adult, reading',), {})), \
+                 patch('rs_tipo_native.interface.pipe_adapter', return_value=None):
+                result = RSTIPOPrompt().expand(character_count=1, expand_common=True,
+                    common_prompt=common, character1='adult', max_added_tags=1)
+                self.assertEqual(result['result'][1:3], ('cafe', 'adult, reading'))
+
+    def test_in_place_sampler_cannot_destroy_other_candidates_on_rejection(self):
+        def top_one(scores):
+            token = scores.argmax(-1)
+            scores.fill_(-torch.inf)
+            return token
+
+        model = SimpleNamespace(sample_token=top_one)
+        logits = torch.arange(65., 0., -1).unsqueeze(0)
+        original = logits.clone()
+        interrupt, progress = Mock(), Mock()
+        with token_constraints(model, lambda ids: 'blue eyes' if ids[-1] < 64 else 'green',
+                ('eyes', 'blue eyes'), interrupt, progress) as report:
+            self.assertEqual(model.sample_token(logits).item(), 64)
+        self.assertTrue(torch.equal(logits, original))
+        self.assertEqual(interrupt.call_count, 65)
+        progress.assert_called_once_with(1)
+        self.assertEqual(report['hits'], {'eyes': 64})
+
+    def test_exclusions_check_interrupt_before_retry_and_restore_sampler(self):
+        original = Mock(return_value=torch.tensor([0]))
+        model = SimpleNamespace(sample_token=original)
+        interrupt, progress = Mock(side_effect=[None, InterruptedError]), Mock()
+        with self.assertRaises(InterruptedError), token_constraints(
+                model, lambda ids: 'blocked', ('blocked',), interrupt, progress) as report:
+            model.sample_token(torch.ones(1, 2))
+        original.assert_called_once()
+        progress.assert_not_called()
+        self.assertIs(model.sample_token, original)
+        self.assertEqual(report['blocked_candidates'], 1)
+        with self.assertRaisesRegex(RuntimeError, 'block all candidate'), token_constraints(
+                model, str, ('blocked',), Mock(), progress):
+            model.sample_token(torch.full((1, 2), -torch.inf))
+        original.assert_called_once()
+
+    def test_gemma_exclusion_window_matches_full_decode_and_falls_back_safely(self):
+        vocab = dict(enumerate(('▁garden', '▁ＢＬＵＥ', '_', 'eyes', '▁하늘', '색', '▁safe',
+                                '▁(red', ':1.2)', '▁2::', '::', '<eos>', '<0xEE>')))
+        def run(pieces, window):
+            lengths, selected = [], []
+            def decode(ids):
+                lengths.append(len(ids))
+                return ''.join(vocab[i] for i in ids).replace('▁', ' ').replace('<eos>', '').strip()
+            model = SimpleNamespace(sample_token=lambda x: x.argmax(-1))
+            with patch('rs_tipo_native.gemma_runtime._gemma_vocab', return_value=window), \
+                 token_constraints(model, decode, ('blue eyes', '하늘색', 'garden red'),
+                                   lambda: None, lambda n: None) as report:
+                for token in pieces:
+                    scores = torch.zeros(1, len(vocab))
+                    scores[0, 6], scores[0, token] = 1., 2.
+                    selected.append(model.sample_token(scores).item())
+            return selected, report, lengths
+
+        prefix = [0] * 63 + [1, 2, 3, 4, 5] + [0] * 60
+        for tail in ([], [7, 8], [9, 0, 10], [11], [12]):
+            with self.subTest(tail=tail):
+                full = run(prefix + tail, None)
+                fast = run(prefix + tail, vocab)
+                self.assertEqual(full[:2], fast[:2])
+                self.assertEqual(fast[1]['hits']['blue eyes'], 1)
+                self.assertEqual(fast[1]['hits']['하늘색'], 1)
+                if tail:
+                    self.assertEqual(fast[2][-1], len(prefix + tail))
+                else:
+                    self.assertLessEqual(max(fast[2]), 32)
+
     def test_blank_common_reaches_public_node_with_original_weights_and_new_tags(self):
         from rs_tipo_native.nodes import RSTIPOPrompt
         raw = json.dumps({'common': '', 'characters': {'1': 'The adult wears a blue jacket.'}})

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.17 — 2026-12-30
+
+- Accelerate Gemma TIPO `heretic_ara_q4` with optional Triton dequantization
+  on NVIDIA GPUs with compute capability 8.0 or newer. Compatible ComfyUI
+  builds using PyTorch's `native` allocator can also replay CUDA Graphs.
+  Inspect `calls[].boost` in Model Details for the active path and fallback.
+- Reuse GGUF LoRA weights on the device during generation, including when
+  CUDA Graphs are off. Clear the cache on completion, cancellation or error.
+  Switch between Q4 and local safetensors using one cached Gemma base and
+  validate the adapter once per load request.
+- Check cancellation on every excluded-token retry, preserve the original
+  scores and limit repeated decoding at safe Gemma word boundaries. Keep
+  full decoding for complex cases such as prompt weights.
+- Handle escaped backslashes before quotes when repairing scene JSON and
+  avoid adding a leading comma to empty or comma-only tag lists.
+- On an RTX 5060 Ti with the presampling LoRA, Triton enabled and CUDA
+  Graphs off, median generation time for 48 tokens fell from 2.040 s to
+  1.529 s across four warm runs per build. The baseline was the initial
+  Q4 boost commit `e95e7ca`. Token IDs matched in this comparison. Peak
+  PyTorch allocation rose by about 22 MiB during generation.
+
 ## 0.2.16 — 2026-12-06
 
 - Check whole tags in TIPO 2.1 tag output and word boundaries in natural-language
