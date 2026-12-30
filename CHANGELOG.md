@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.18 — 2026-12-30
+
+- Include the Gemma Q4 boost and fixes from the 0.2.17 tag in this release.
+- Require `tokenizers>=0.21,<1` for TIPO 2.1. The 1.0.1 API changes tokenizer
+  loading and omits the character offsets used to assign prompt tokens to
+  the common and character inputs.
+
 ## 0.2.17 — 2026-12-30
 
 - Accelerate Gemma TIPO `heretic_ara_q4` with optional Triton dequantization

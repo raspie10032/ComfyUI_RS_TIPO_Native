@@ -3,7 +3,12 @@
 **원본 TIPO 2.1과 Gemma 기반 TIPO LoRA를 같은 ComfyUI 노드에서 선택해 사용하는 방법**입니다.
 2026-12-30 기준이며 노드 이름은 **RS TIPO Native (Experimental)**입니다.
 
-**0.2.17 Gemma Q4 부스트**는 조건이 맞으면 자동으로 켜집니다.
+**0.2.18**에는 Gemma Q4 부스트와 TIPO 2.1 설치 호환성 수정이 포함됩니다.
+TIPO 2.1은 공통·캐릭터 프롬프트를 구분할 때 문자 위치 정보가 필요해
+`tokenizers>=0.21,<1`을 사용합니다. 0.2.17 태그에서 `tokenizers` 1.x가 설치됐다면
+노드 업데이트 후 ComfyUI의 Python 환경에 새 `requirements.txt`를 적용해 주세요.
+
+**Gemma Q4 부스트**는 조건이 맞으면 자동으로 켜집니다.
 CUDA Graph를 꺼도 생성 중에 GPU로 옮긴 LoRA 가중치를 재사용할 수 있습니다.
 Q4와 로컬 BF16 모델을 바꿀 때는 이전 베이스와 LoRA 복제본을 캐시에서 비웁니다.
 제외 태그로 후보를 다시 뽑는 중에도 취소할 수 있습니다.

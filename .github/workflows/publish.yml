@@ -69,6 +69,7 @@ jobs:
             Reuse LoRA weights during generation and release the previous
             cached base when switching models. Improve exclusion retries,
             JSON quote recovery and handling of empty tag lists.
+            Require tokenizers below 1.0 for TIPO 2.1 character offsets.
         run: |
           test -n "$REGISTRY_ACCESS_TOKEN"
           comfy --skip-prompt --no-enable-telemetry node publish --token "$REGISTRY_ACCESS_TOKEN"

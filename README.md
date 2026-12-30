@@ -21,7 +21,12 @@ These are alternative backends selected by `model_family`, never a two-model
 translation chain. Korean input requires Gemma TIPO; TIPO 2.1 accepts English.
 [한국어 사용법](docs/usage.ko.md) · [Model sources and download behavior](docs/native-models.md)
 
-**Version 0.2.17** adds automatic acceleration for Gemma TIPO's
+**Version 0.2.18** includes Gemma Q4 Boost and limits `tokenizers` to
+`>=0.21,<1`. TIPO 2.1 uses character offsets to distinguish common and
+character prompts. If you installed the 0.2.17 tag with `tokenizers` 1.x,
+update the node and install its updated requirements in ComfyUI's environment.
+
+**Gemma Q4 Boost** runs automatically with Gemma TIPO's
 `heretic_ara_q4` option. The node tries fused GGUF dequantization when Triton
 is available on NVIDIA GPUs with compute capability 8.0 or newer (Ampere
 onward). CUDA Graph replay also requires a
